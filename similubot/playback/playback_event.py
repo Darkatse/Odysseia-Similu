@@ -211,6 +211,41 @@ class PlaybackEvent:
         except Exception as e:
             self.logger.error(f"❌ 发送跳过通知时出错: {e}", exc_info=True)
 
+    async def song_playback_failed(self, bot, guild_id, channel_id, song: SongInfo, reason: str) -> None:
+        """
+        发送歌曲下载/播放失败的通知
+
+        过去下载失败时只写日志并静默跳到下一首，用户会觉得“加进队列的歌消失了”。
+
+        Args:
+            bot: Discord机器人实例
+            guild_id: 服务器ID
+            channel_id: 文本频道ID
+            song: 失败的歌曲
+            reason: 面向用户的失败原因
+        """
+        try:
+            requester_name = getattr(song.requester, 'display_name', None) or getattr(song.requester, 'name', '未知用户')
+            self.logger.debug(f"⚠️ 发送播放失败通知 - 服务器 {guild_id}, 歌曲: {song.title}, 原因: {reason}")
+
+            embed = discord.Embed(
+                title="⚠️ 播放失败，已跳过",
+                description=f"**{song.title}**",
+                color=discord.Color.red()
+            )
+            embed.add_field(name="原因", value=(reason or "未知原因")[:1024], inline=False)
+            embed.add_field(name="点歌人", value=requester_name, inline=True)
+
+            channel = bot.get_channel(channel_id)
+            if channel:
+                await channel.send(embed=embed)
+                self.logger.info(f"✅ 播放失败通知发送成功 - {song.title}")
+            else:
+                self.logger.warning(f"❌ 频道 {channel_id} 不存在，无法发送播放失败通知")
+
+        except Exception as e:
+            self.logger.error(f"❌ 发送播放失败通知时出错: {e}", exc_info=True)
+
     async def your_song_notification(self, bot, guild_id, channel_id, song, interval) -> None:
         """
         发送轮到你的歌的提醒通知

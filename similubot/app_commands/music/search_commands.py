@@ -8,6 +8,7 @@
 - 队列公平性检查
 """
 
+import inspect
 import logging
 from typing import Any, Optional
 import discord
@@ -16,10 +17,27 @@ from discord import app_commands
 from ..core.base_command import BaseSlashCommand
 from ..ui.message_visibility import MessageVisibility, MessageType
 from similubot.utils.config_manager import ConfigManager
-from similubot.utils.netease_search import search_songs, get_playback_url
+from similubot.utils.netease_search import search_songs, canonical_song_url
+from similubot.utils.url_input import extract_urls, extract_search_hint
 from similubot.core.interfaces import AudioInfo, NetEaseSearchResult
 from similubot.progress.discord_updater import DiscordProgressUpdater
 from similubot.queue.user_queue_status import UserQueueStatusService
+
+
+# 面向用户的来源显示名称
+_SOURCE_DISPLAY_NAMES = {
+    "youtube": "YouTube",
+    "catbox": "Catbox",
+    "bilibili": "Bilibili",
+    "soundcloud": "SoundCloud",
+    "netease": "网易云音乐",
+}
+
+_UNSUPPORTED_LINK_MESSAGE = (
+    "暂不支持该链接。\n"
+    "支持：YouTube、Bilibili（含 b23.tv 短链）、网易云音乐（含 163cn.tv 短链）、SoundCloud、Catbox / Litterbox 音频链接，"
+    "也可以直接输入歌名在网易云音乐中搜索。"
+)
 
 
 class MusicSearchCommands(BaseSlashCommand):
@@ -98,9 +116,13 @@ class MusicSearchCommands(BaseSlashCommand):
                 )
                 self.logger.debug(f"设置服务器 {interaction.guild.id} 的文本频道为 {interaction.channel.id}")
 
-            # 检查是否为支持的URL
-            if self.music_player.is_supported_url(query):
-                await self._handle_url_request(interaction, query)
+            # 从输入中解析链接（支持分享文案、嵌入代码、短链等）
+            resolved_url = self._resolve_query_url(query)
+            if resolved_url:
+                await self._handle_url_request(interaction, resolved_url)
+            elif extract_urls(query):
+                # 含有链接但平台不受支持：尽量改为按歌名搜索
+                await self._handle_unsupported_link(interaction, query)
             else:
                 # 默认行为：NetEase搜索
                 await self._handle_netease_search(interaction, query)
@@ -108,6 +130,46 @@ class MusicSearchCommands(BaseSlashCommand):
         except Exception as e:
             self.logger.error(f"处理点歌请求失败: {e}", exc_info=True)
             await self.handle_command_error(interaction, e)
+
+    def _resolve_query_url(self, query: str) -> Optional[str]:
+        """
+        解析用户输入中第一个受支持的链接，并返回其规范化形式
+
+        Args:
+            query: 用户输入
+
+        Returns:
+            规范化URL；没有受支持的链接时返回 None
+        """
+        resolver = getattr(self.music_player, 'resolve_input', None)
+        if callable(resolver):
+            try:
+                resolved = resolver(query)
+                if isinstance(resolved, tuple) and len(resolved) == 2:
+                    url = resolved[0]
+                    return url if isinstance(url, str) and url else None
+            except Exception as e:
+                self.logger.warning(f"解析输入链接失败，回退到旧的检测方式: {e}")
+
+        # 兼容旧接口
+        return query if self.music_player.is_supported_url(query) else None
+
+    async def _handle_unsupported_link(self, interaction: discord.Interaction, query: str) -> None:
+        """
+        处理包含不受支持链接的输入
+
+        例如汽水音乐/酷狗的分享文案：优先提取《歌名》改为网易云搜索，否则提示支持的平台。
+        """
+        hint = extract_search_hint(query)
+        if hint:
+            self.logger.debug(f"不支持的链接，改为搜索: {hint}")
+            await self._handle_netease_search(
+                interaction,
+                hint,
+                notice=f"暂不支持该链接的平台，已改为在网易云音乐搜索：**{hint}**"
+            )
+        else:
+            await self.send_error_response(interaction, _UNSUPPORTED_LINK_MESSAGE)
 
     async def _handle_url_request(self, interaction: discord.Interaction, url: str) -> None:
         """
@@ -120,7 +182,7 @@ class MusicSearchCommands(BaseSlashCommand):
         try:
             # 检测音频源类型
             source_type = self.music_player.detect_audio_source_type(url)
-            source_name = source_type.value.title() if source_type else "Audio"
+            source_name = _SOURCE_DISPLAY_NAMES.get(source_type.value, source_type.value) if source_type else "音频"
 
             # 发送初始响应
             embed = discord.Embed(
@@ -162,21 +224,30 @@ class MusicSearchCommands(BaseSlashCommand):
             self.logger.error(f"处理URL请求失败: {e}", exc_info=True)
             await self.handle_command_error(interaction, e)
 
-    async def _handle_netease_search(self, interaction: discord.Interaction, query: str) -> None:
+    async def _handle_netease_search(
+        self,
+        interaction: discord.Interaction,
+        query: str,
+        notice: Optional[str] = None
+    ) -> None:
         """
         处理NetEase音乐搜索
 
         Args:
             interaction: Discord交互对象
             query: 搜索关键词
+            notice: 附加提示（例如“链接不受支持，已改为搜索”）
         """
         try:
             self.logger.debug(f"NetEase搜索: {query}")
 
             # 发送搜索中的消息（ephemeral）
+            description = f"正在网易云音乐中搜索: **{query}**"
+            if notice:
+                description = f"{notice}\n{description}"
             embed = discord.Embed(
                 title="🔍 搜索中...",
-                description=f"正在网易云音乐中搜索: **{query}**",
+                description=description,
                 color=discord.Color.blue()
             )
             await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -301,8 +372,8 @@ class MusicSearchCommands(BaseSlashCommand):
             search_result: 搜索结果
         """
         try:
-            # 构建播放URL
-            playback_url = get_playback_url(search_result.song_id, use_api=True)
+            # 构建规范化URL（播放前再实时解析可播放直链）
+            playback_url = canonical_song_url(search_result.song_id)
 
             self.logger.debug(f"添加NetEase歌曲: {search_result.get_display_name()} - URL: {playback_url}")
 
@@ -378,6 +449,13 @@ class MusicSearchCommands(BaseSlashCommand):
             音频信息或None
         """
         try:
+            # 优先通过提供者工厂获取（带短期缓存，且支持所有来源，包括网易云）
+            extractor = getattr(self.music_player, 'extract_audio_info', None)
+            if callable(extractor):
+                result = extractor(url)
+                if inspect.isawaitable(result):
+                    return await result
+
             if source_type and source_type.value == "youtube":
                 return await self.music_player.youtube_client.extract_audio_info(url)
             elif source_type and source_type.value == "catbox":
@@ -475,7 +553,7 @@ class MusicSearchCommands(BaseSlashCommand):
                 value="等待当前歌曲播放完成后，您就可以再次请求这首歌曲了。",
                 inline=False
             )
-        elif "时长" in error or "too long" in error.lower():
+        elif "超过了最大限制" in error or "too long" in error.lower():
             embed = discord.Embed(
                 title="⏱️ 歌曲时长超限",
                 description=error,
@@ -539,7 +617,7 @@ class MusicSearchCommands(BaseSlashCommand):
             audio_info = AudioInfo(
                 title=search_result.title,
                 duration=search_result.duration or 0,
-                url=get_playback_url(search_result.song_id, use_api=True),
+                url=canonical_song_url(search_result.song_id),
                 uploader=search_result.artist
             )
 

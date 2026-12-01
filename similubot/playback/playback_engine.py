@@ -120,6 +120,7 @@ class PlaybackEngine(IPlaybackEngine):
         "show_song_info": [], # 歌曲信息
         "your_song_notification": [], # 要轮到你的歌了！
         "song_added_notification": [], # 歌曲添加到队列的公共通知
+        "song_playback_failed": [], # 歌曲下载/播放失败并被跳过
     }
     
     def add_event_handler(self, event_type: str, handler: callable) -> None:
@@ -210,11 +211,12 @@ class PlaybackEngine(IPlaybackEngine):
             # 检查URL是否支持
             if not self.audio_provider_factory.is_supported_url(url):
                 return False, None, "不支持的URL格式"
-            
-            # 提取音频信息
-            audio_info = await self.audio_provider_factory.extract_audio_info(url)
+
+            # 提取音频信息（失败时带回面向用户的原因）
+            audio_info, extract_error = await self.audio_provider_factory.extract_audio_info_detailed(url)
             if not audio_info:
-                return False, None, "无法获取音频信息"
+                reason = extract_error or "未知原因"
+                return False, None, f"无法获取音频信息：{reason}"
             
             # 添加到队列
             queue_manager = self.get_queue_manager(guild_id)
@@ -536,6 +538,8 @@ class PlaybackEngine(IPlaybackEngine):
                 success, audio_info, error = await self.audio_provider_factory.download_audio(song.url)
                 if not success or not audio_info:
                     self.logger.error(f"下载音频失败 - {song.title}: {error}")
+                    self._notify_playback_failed(guild_id, song, error)
+                    queue_manager.notify_song_finished(song)
                     continue
 
                 # 播放音频
@@ -552,6 +556,34 @@ class PlaybackEngine(IPlaybackEngine):
             if guild_id in self._playback_tasks:
                 del self._playback_tasks[guild_id]
     
+    def _notify_playback_failed(self, guild_id: int, song: SongInfo, reason: Optional[str]) -> None:
+        """在文本频道通知某首歌因下载/播放失败被跳过"""
+        text_channel_id = self.get_text_channel_id(guild_id)
+        if not text_channel_id:
+            self.logger.warning(f"⚠️ 服务器 {guild_id} 没有设置文本频道，无法发送播放失败通知")
+            return
+        asyncio.create_task(
+            self._trigger_event(
+                "song_playback_failed",
+                guild_id=guild_id,
+                channel_id=text_channel_id,
+                song=song,
+                reason=reason or "未知原因",
+            )
+        )
+
+    def _get_ffmpeg_stream_options(self) -> Dict[str, str]:
+        """获取流式播放 URL 时使用的 FFmpeg 参数（来自配置）"""
+        before = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        options = "-vn"
+        if self.config:
+            try:
+                before = self.config.get('music.ffmpeg_options.before', before) or before
+                options = self.config.get('music.ffmpeg_options.options', options) or options
+            except Exception:
+                pass
+        return {"before_options": before, "options": options}
+
     async def _play_audio_file(self, guild_id: int, file_path: str, song: SongInfo) -> None:
         """播放音频文件"""
         try:
@@ -662,8 +694,8 @@ class PlaybackEngine(IPlaybackEngine):
 
             self.logger.debug(f"使用播放链接: {playable_url}")
 
-            # 创建音频源
-            audio_source = discord.FFmpegPCMAudio(playable_url)
+            # 创建音频源（流式播放需要断线重连参数）
+            audio_source = discord.FFmpegPCMAudio(playable_url, **self._get_ffmpeg_stream_options())
 
             # 播放完成事件
             playback_finished = asyncio.Event()
@@ -766,11 +798,8 @@ class PlaybackEngine(IPlaybackEngine):
             # 处理 MockMember（已离开服务器的用户）和真实用户
             requester_name = getattr(next_song.requester, 'name', next_song.requester.display_name)
             is_mock_member = not hasattr(next_song.requester, 'guild') or next_song.requester.__class__.__name__ == 'MockMember'
-            requester2_name = getattr(next_2_song.requester, 'name', next_2_song.requester.display_name) if next_2_song else "未知"
-            is_mock_member2 = not hasattr(next_2_song.requester, 'guild') or next_2_song.requester.__class__.__name__ == 'MockMember'
 
             self.logger.debug(f"🔍 检查下一首歌曲的点歌人状态: {next_song.title} - {requester_name}")
-            self.logger.debug(f"🔍 检查下下首歌曲的点歌人状态: {next_2_song.title} - {requester2_name}")
 
             # 检查下一首歌曲的点歌人是否在语音频道
             if is_mock_member or not next_song.requester.voice or not next_song.requester.voice.channel:
@@ -796,8 +825,16 @@ class PlaybackEngine(IPlaybackEngine):
             else:
                 self.logger.debug(f"✅ 下一首歌曲的点歌人 {next_song.requester.name} 在语音频道中")
 
+            # 只有一首待播歌曲时没有“下下首”
+            if not next_2_song:
+                return
+
+            requester2_name = getattr(next_2_song.requester, 'name', next_2_song.requester.display_name)
+            is_mock_member2 = not hasattr(next_2_song.requester, 'guild') or next_2_song.requester.__class__.__name__ == 'MockMember'
+            self.logger.debug(f"🔍 检查下下首歌曲的点歌人状态: {next_2_song.title} - {requester2_name}")
+
             if is_mock_member2 or not next_2_song.requester.voice or not next_2_song.requester.voice.channel:
-                if is_mock_member:
+                if is_mock_member2:
                     self.logger.debug(f"📢 下下首歌曲的点歌人 {requester2_name} 已离开服务器，发送提醒通知")
                 else:
                     self.logger.debug(f"📢 下下首歌曲的点歌人 {requester2_name} 不在语音频道，发送提醒通知")

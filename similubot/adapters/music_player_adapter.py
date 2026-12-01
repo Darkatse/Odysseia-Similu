@@ -21,6 +21,17 @@ class AudioSourceType(Enum):
     CATBOX = "catbox"
     BILIBILI = "bilibili"
     SOUNDCLOUD = "soundcloud"
+    NETEASE = "netease"
+
+
+# 面向用户的来源显示名称
+AUDIO_SOURCE_DISPLAY_NAMES = {
+    "youtube": "YouTube",
+    "catbox": "Catbox",
+    "bilibili": "Bilibili",
+    "soundcloud": "SoundCloud",
+    "netease": "网易云音乐",
+}
 
 class MusicPlayerAdapter:
     """
@@ -191,8 +202,30 @@ class MusicPlayerAdapter:
             return AudioSourceType.BILIBILI
         elif provider_name == 'soundcloud':
             return AudioSourceType.SOUNDCLOUD
+        elif provider_name == 'netease':
+            return AudioSourceType.NETEASE
 
         return None
+
+    def resolve_input(self, text: str) -> Tuple[Optional[str], Optional[AudioSourceType]]:
+        """
+        从用户输入（分享文案、嵌入代码等）中解析出规范化链接及来源类型
+
+        Returns:
+            (规范化URL, 来源类型)；没有受支持的链接时均为 None
+        """
+        url, provider = self._playback_engine.audio_provider_factory.resolve_input(text)
+        if not url or not provider:
+            return None, None
+        return url, self.detect_audio_source_type(url)
+
+    async def extract_audio_info(self, url: str):
+        """通过提供者工厂获取音频信息（带短期缓存）"""
+        return await self._playback_engine.audio_provider_factory.extract_audio_info(url)
+
+    async def extract_audio_info_detailed(self, url: str):
+        """通过提供者工厂获取音频信息，失败时返回原因"""
+        return await self._playback_engine.audio_provider_factory.extract_audio_info_detailed(url)
     
     async def connect_to_user_channel(self, user: discord.Member) -> Tuple[bool, Optional[str]]:
         """

@@ -164,7 +164,8 @@ class SimiluBot:
                 "show_song_info": self.playback_event.show_song_info,
                 "song_requester_absent_skip": self.playback_event.song_requester_absent_skip,
                 "your_song_notification": self.playback_event.your_song_notification,
-                "song_added_notification": self.playback_event.song_added_notification
+                "song_added_notification": self.playback_event.song_added_notification,
+                "song_playback_failed": self.playback_event.song_playback_failed,
             }
 
             for event_type, handler in event_mappings.items():
