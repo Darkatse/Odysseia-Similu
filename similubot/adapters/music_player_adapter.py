@@ -426,9 +426,7 @@ class MusicPlayerAdapter:
             # 清理语音连接
             await self.voice_manager.cleanup_all_connections()
             
-            # 清理临时文件
-            cleanup_results = self._playback_engine.audio_provider_factory.cleanup_temp_files()
-            self.logger.debug(f"临时文件清理结果: {cleanup_results}")
+            # 临时文件是跨重启保留的缓存，由 TempCacheManager 按容量上限统一淘汰，关闭时不再清理
             
         except Exception as e:
             self.logger.error(f"清理资源时发生错误: {e}")

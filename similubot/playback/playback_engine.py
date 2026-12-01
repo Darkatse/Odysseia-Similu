@@ -9,16 +9,27 @@ import logging
 import asyncio
 import os
 import time
-from typing import Optional, Dict, Any, Tuple
+from dataclasses import dataclass
+from typing import Optional, Dict, Any, List, Tuple
 import discord
 from discord.ext import commands
 
 from similubot.core.interfaces import IPlaybackEngine, IQueueManager, IVoiceManager, IAudioProvider, SongInfo
 from similubot.progress.base import ProgressCallback
 from similubot.provider import AudioProviderFactory
+from similubot.provider.errors import ErrorKind, ProviderMessage, error_kind_of
+from similubot.utils.temp_cache import CacheReport, TempCacheManager
 from similubot.queue import QueueManager, PersistenceManager
 from .voice_manager import VoiceManager
 from .seek_manager import SeekManager
+
+
+@dataclass
+class _PrefetchEntry:
+    """一次“预取下一首”的后台下载"""
+    url: str
+    task: Optional[asyncio.Task] = None
+    started: bool = False  # 已拿到预取信号量、真正开始下载
 
 
 class PlaybackEngine(IPlaybackEngine):
@@ -62,6 +73,18 @@ class PlaybackEngine(IPlaybackEngine):
         # 播放状态跟踪
         self._playback_tasks: Dict[int, asyncio.Task] = {}
         self._current_audio_files: Dict[int, str] = {}
+
+        # 临时目录缓存（容量上限 + LRU）；首次完整扫描由运维维护循环在就绪后执行
+        self.cache_manager = TempCacheManager.from_config(temp_dir, config)
+        self.audio_provider_factory.set_file_observer(self._on_cache_file_used)
+        self._cache_enforce_task: Optional[asyncio.Task] = None
+
+        # 预取下一首：每个服务器至多一个，全局同时只下载一个，避免占满 yt-dlp 并发槽
+        self._prefetches: Dict[int, _PrefetchEntry] = {}
+        self._prefetch_semaphore = asyncio.Semaphore(1)
+
+        # 连续网络失败计数（熔断用）
+        self._network_failure_streak: Dict[int, int] = {}
         
         # 播放时间跟踪
         self._playback_start_times: Dict[int, float] = {}
@@ -121,7 +144,14 @@ class PlaybackEngine(IPlaybackEngine):
         "your_song_notification": [], # 要轮到你的歌了！
         "song_added_notification": [], # 歌曲添加到队列的公共通知
         "song_playback_failed": [], # 歌曲下载/播放失败并被跳过
+        "playback_paused_network": [], # 连续网络失败，暂停后继续
     }
+
+    # 网络失败重试与熔断参数
+    NETWORK_RETRY_DELAYS = (3, 10)        # 同一首歌遇到网络错误时的重试间隔（秒）
+    NETWORK_BREAKER_THRESHOLD = 3         # 连续多少首因网络失败后暂停
+    NETWORK_BREAKER_BASE_PAUSE = 60       # 首次暂停秒数，之后每次翻倍
+    NETWORK_BREAKER_MAX_PAUSE = 300       # 暂停上限（秒）
     
     def add_event_handler(self, event_type: str, handler: callable) -> None:
         """
@@ -238,9 +268,11 @@ class PlaybackEngine(IPlaybackEngine):
             # 触发歌曲添加通知事件
             await self._trigger_song_added_notification(guild_id, audio_info, position, "点歌", requester)
 
-            # 如果没有正在播放，开始播放
+            # 如果没有正在播放，开始播放；否则这首可能成为下一首，尝试预取
             if not self.is_playing(guild_id):
                 await self._start_playback_if_needed(guild_id)
+            else:
+                self._schedule_prefetch(guild_id)
 
             return True, position, None
             
@@ -349,8 +381,10 @@ class PlaybackEngine(IPlaybackEngine):
                 self._playback_tasks[guild_id].cancel()
                 del self._playback_tasks[guild_id]
 
-            # 清理音频文件
+            # 释放当前文件保护、丢弃预取与熔断状态（文件留在缓存中）
             await self._cleanup_current_audio(guild_id)
+            self._discard_prefetch(guild_id)
+            self._network_failure_streak.pop(guild_id, None)
 
             self.logger.info(f"停止播放 - 服务器 {guild_id}: 清空了 {cleared_count} 首歌曲")
             return True, None
@@ -534,13 +568,16 @@ class PlaybackEngine(IPlaybackEngine):
                         self.logger.warning(f"⚠️ 服务器 {guild_id} 没有设置文本频道，无法发送跳过通知")
                     continue
 
-                # 下载音频文件
-                success, audio_info, error = await self.audio_provider_factory.download_audio(song.url)
+                # 获取音频文件（优先复用预取结果；网络错误自动重试）
+                success, audio_info, error = await self._obtain_audio(guild_id, song)
                 if not success or not audio_info:
                     self.logger.error(f"下载音频失败 - {song.title}: {error}")
                     self._notify_playback_failed(guild_id, song, error)
                     queue_manager.notify_song_finished(song)
+                    await self._handle_download_failure(guild_id, queue_manager, error)
                     continue
+
+                self._network_failure_streak.pop(guild_id, None)
 
                 # 播放音频
                 if audio_info.file_path and os.path.exists(audio_info.file_path):
@@ -552,10 +589,284 @@ class PlaybackEngine(IPlaybackEngine):
         except Exception as e:
             self.logger.error(f"播放循环出错 - 服务器 {guild_id}: {e}")
         finally:
-            # 清理播放任务
+            # 清理播放任务；队列播完后熔断计数清零，避免下次点歌一失败就长时间暂停
+            self._network_failure_streak.pop(guild_id, None)
             if guild_id in self._playback_tasks:
                 del self._playback_tasks[guild_id]
     
+    # ------------------------------------------------------------------
+    # 下载：预取复用、网络重试、熔断
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_requester_absent(song: SongInfo) -> bool:
+        """点歌人已离开服务器（MockMember）或不在语音频道"""
+        requester = getattr(song, "requester", None)
+        if requester is None:
+            return True
+        is_mock_member = not hasattr(requester, 'guild') or requester.__class__.__name__ == 'MockMember'
+        voice = getattr(requester, "voice", None)
+        return is_mock_member or not voice or not getattr(voice, "channel", None)
+
+    def _prefetch_enabled(self) -> bool:
+        if not self.config:
+            return True
+        try:
+            value = self.config.get('playback.prefetch_next', True)
+        except Exception:
+            return True
+        return value if isinstance(value, bool) else True
+
+    def _schedule_prefetch(self, guild_id: int) -> None:
+        """
+        在后台下载队首的下一首歌曲（当前歌开始播放后、或播放中有新歌入队时调用）
+
+        幂等：同一 URL 已在预取则不重复。下载结果写入缓存，播放循环轮到它时直接复用。
+        """
+        if not self._prefetch_enabled():
+            return
+        try:
+            next_song = self.get_queue_manager(guild_id).peek_next_song(0)
+        except Exception as e:
+            self.logger.debug(f"预取：读取下一首失败 - 服务器 {guild_id}: {e}")
+            return
+        url = getattr(next_song, "url", None) if next_song else None
+        if not url or not isinstance(url, str):
+            return
+        # 点歌人不在语音频道的歌轮到时会被跳过，不必预取
+        if self._is_requester_absent(next_song):
+            return
+
+        current = self._prefetches.get(guild_id)
+        if current and current.url == url:
+            return
+        if current:
+            self._discard_prefetch(guild_id)
+
+        try:
+            entry = _PrefetchEntry(url=url)
+            entry.task = asyncio.create_task(self._run_prefetch(entry, getattr(next_song, "title", url)))
+        except RuntimeError:
+            return  # 没有运行中的事件循环
+        self._prefetches[guild_id] = entry
+
+    async def _run_prefetch(self, entry: _PrefetchEntry, title: str):
+        async with self._prefetch_semaphore:
+            entry.started = True
+            self.logger.debug(f"预取下一首: {title}")
+            try:
+                result = await self.audio_provider_factory.download_audio(entry.url)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.logger.warning(f"预取出错 - {title}: {e}")
+                return False, None, ProviderMessage("预取失败", ErrorKind.UNKNOWN)
+            if result and result[0]:
+                self.logger.info(f"预取完成: {title}")
+            else:
+                self.logger.info(f"预取失败 - {title}: {result[2] if result else None}")
+            return result
+
+    def _discard_prefetch(self, guild_id: int) -> None:
+        """丢弃预取引用；尚在排队的直接取消，已开始的让它下完（执行器线程无法中断，文件进入缓存）"""
+        entry = self._prefetches.pop(guild_id, None)
+        if entry and entry.task and not entry.started and not entry.task.done():
+            entry.task.cancel()
+
+    async def _obtain_audio(self, guild_id: int, song: SongInfo):
+        """
+        获取要播放的音频：复用同一首的预取结果，否则（或预取失败时）正常下载
+
+        Returns:
+            (成功标志, 音频信息, 错误消息)
+        """
+        entry = self._prefetches.get(guild_id)
+        if entry and entry.url == song.url and entry.task is not None and (entry.started or entry.task.done()):
+            self._prefetches.pop(guild_id, None)
+            try:
+                # shield：播放循环被取消时不连带取消下载
+                result = await asyncio.shield(entry.task)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if not entry.task.cancelled() or (current is not None and current.cancelling()):
+                    raise  # 播放循环本身被取消（停止/退出），不要吞掉
+                result = None
+            except Exception as e:
+                self.logger.debug(f"预取任务异常: {e}")
+                result = None
+            if self._is_usable_download(result):
+                return result
+            if result and not result[0] and error_kind_of(result[2]) in (ErrorKind.CONTENT, ErrorKind.ENVIRONMENT):
+                # 内容问题（已删除/地区限制）或运行环境问题（风控/CDN 拒绝）：立即重试没有意义，
+                # 还会加重限流并让运维告警的连续失败计数翻倍
+                return result
+            self.logger.info(f"预取结果不可用，重新下载: {song.title}")
+        elif entry and (entry.url != song.url or not entry.started):
+            # 队列变化或预取还没开始：放弃预取，直接下载
+            self._discard_prefetch(guild_id)
+
+        result = await self._download_with_retry(song.url)
+        if result and result[0] and result[1] and not self._is_usable_download(result):
+            # 极小概率：缓存命中后文件刚好被淘汰，重新下载一次
+            self.logger.warning(f"下载结果的本地文件已不存在，重新下载: {song.title}")
+            result = await self._download_with_retry(song.url)
+        return result
+
+    @staticmethod
+    def _is_usable_download(result) -> bool:
+        """下载成功，且（若有本地文件）文件仍然存在"""
+        if not result or not result[0] or not result[1]:
+            return False
+        file_path = getattr(result[1], "file_path", None)
+        return not file_path or os.path.exists(file_path)
+
+    async def _download_with_retry(self, url: str):
+        """下载；遇到网络类错误按 NETWORK_RETRY_DELAYS 重试"""
+        result = await self.audio_provider_factory.download_audio(url)
+        for delay in self.NETWORK_RETRY_DELAYS:
+            success, audio_info, error = result
+            if (success and audio_info) or error_kind_of(error) != ErrorKind.NETWORK:
+                return result
+            self.logger.info(f"网络错误，{delay} 秒后重试下载: {url}")
+            await asyncio.sleep(delay)
+            result = await self.audio_provider_factory.download_audio(url)
+        return result
+
+    async def _handle_download_failure(self, guild_id: int, queue_manager: IQueueManager, error: Optional[str]) -> None:
+        """
+        熔断：连续多首因网络失败时暂停一段时间再继续，避免网络中断期间整队被快速清空
+
+        非网络类失败（内容问题、风控等）会清零计数。
+        """
+        if error_kind_of(error) != ErrorKind.NETWORK:
+            self._network_failure_streak.pop(guild_id, None)
+            return
+
+        streak = self._network_failure_streak.get(guild_id, 0) + 1
+        self._network_failure_streak[guild_id] = streak
+        if streak < self.NETWORK_BREAKER_THRESHOLD:
+            return
+        try:
+            if queue_manager.get_queue_length() <= 0:
+                self._network_failure_streak.pop(guild_id, None)
+                return
+        except Exception:
+            pass
+
+        pause = min(
+            self.NETWORK_BREAKER_BASE_PAUSE * (2 ** (streak - self.NETWORK_BREAKER_THRESHOLD)),
+            self.NETWORK_BREAKER_MAX_PAUSE,
+        )
+        self.logger.warning(f"连续 {streak} 首因网络问题下载失败，暂停 {pause} 秒 - 服务器 {guild_id}")
+        text_channel_id = self.get_text_channel_id(guild_id)
+        if text_channel_id:
+            asyncio.create_task(
+                self._trigger_event(
+                    "playback_paused_network",
+                    guild_id=guild_id,
+                    channel_id=text_channel_id,
+                    failures=streak,
+                    pause_seconds=pause,
+                )
+            )
+        await asyncio.sleep(pause)
+
+    # ------------------------------------------------------------------
+    # 缓存
+    # ------------------------------------------------------------------
+
+    def _on_cache_file_used(self, path: str) -> None:
+        """工厂在返回本地文件时调用：更新 LRU，必要时在后台淘汰"""
+        self.cache_manager.record_use(path)
+        if self.cache_manager.over_limit:
+            self._schedule_cache_enforce()
+
+    def _schedule_cache_enforce(self) -> None:
+        if self._cache_enforce_task and not self._cache_enforce_task.done():
+            return
+        try:
+            self._cache_enforce_task = asyncio.create_task(self._enforce_cache())
+        except RuntimeError:
+            pass  # 没有运行中的事件循环
+
+    async def _enforce_cache(self) -> None:
+        try:
+            report = await self.cache_manager.enforce_async(self.collect_protected_cache_prefixes())
+            if report.over_limit:
+                self.logger.warning(
+                    f"缓存清理后仍超过上限（{report.total_bytes / 1024 / 1024:.1f} MB），剩余文件均受保护"
+                )
+        except Exception as e:
+            self.logger.error(f"缓存清理出错: {e}", exc_info=True)
+
+    def collect_protected_cache_prefixes(self) -> List[str]:
+        """所有服务器当前歌曲、队列中歌曲和预取中歌曲对应的缓存文件名前缀"""
+        urls: List[str] = []
+        for queue_manager in list(self._queue_managers.values()):
+            try:
+                current = queue_manager.get_current_song()
+                if current is not None:
+                    urls.append(current.url)
+                length = queue_manager.get_queue_length()
+                urls.extend(song.url for song in queue_manager.get_queue_songs(0, max(length, 0)))
+            except Exception as e:
+                self.logger.debug(f"收集队列缓存前缀失败: {e}")
+        urls.extend(entry.url for entry in self._prefetches.values())
+
+        prefixes: List[str] = []
+        seen = set()
+        for url in urls:
+            if not isinstance(url, str) or url in seen:
+                continue
+            seen.add(url)
+            prefixes.extend(self.audio_provider_factory.cache_file_prefixes(url))
+        return prefixes
+
+    async def run_cache_maintenance(self) -> CacheReport:
+        """每小时（及就绪时）的缓存维护：一次目录扫描重建索引、清理残留分片、超上限时淘汰"""
+        report = await self.cache_manager.maintain_async(self.collect_protected_cache_prefixes())
+        self.logger.info(
+            f"缓存维护完成: {report.file_count} 个文件，{report.total_bytes / 1024 / 1024:.1f} MB"
+            f" / 上限 {report.max_bytes / 1024 / 1024:.0f} MB；删除 {report.deleted_files} 个，"
+            f"清理残留分片 {report.partials_removed} 个"
+        )
+        return report
+
+    def _make_after_callback(self, guild_id: int, song: SongInfo, finished: asyncio.Event,
+                             cache_key: Optional[Tuple[int, str]] = None):
+        """
+        生成 voice_client.play 的 after 回调
+
+        discord.py 在播放线程中调用 after；这里通过 call_soon_threadsafe 回到事件循环，
+        否则 asyncio.Event.set() 不会唤醒事件循环，切歌会随机等待到下一次网络事件。
+        """
+        loop = asyncio.get_running_loop()
+
+        def on_finished(error) -> None:
+            try:
+                if error:
+                    self.logger.error(f"播放出错: {error}")
+                try:
+                    # 通知队列管理器歌曲播放完成（用于重复检测）
+                    self.get_queue_manager(guild_id).notify_song_finished(song)
+                except Exception as e:
+                    self.logger.warning(f"通知歌曲播放完成失败: {e}")
+                # 清理播放时间跟踪
+                self._cleanup_playback_tracking(guild_id)
+                if cache_key is not None:
+                    self.cache_manager.release(cache_key)
+            finally:
+                # 无论如何都要唤醒播放循环，否则该服务器的播放会永久卡住
+                finished.set()
+
+        def after_playing(error) -> None:
+            try:
+                loop.call_soon_threadsafe(on_finished, error)
+            except RuntimeError:
+                pass  # 事件循环已关闭（机器人正在退出）
+
+        return after_playing
+
     def _notify_playback_failed(self, guild_id: int, song: SongInfo, reason: Optional[str]) -> None:
         """在文本频道通知某首歌因下载/播放失败被跳过"""
         text_channel_id = self.get_text_channel_id(guild_id)
@@ -592,20 +903,18 @@ class PlaybackEngine(IPlaybackEngine):
 
             # 播放完成事件
             playback_finished = asyncio.Event()
-
-            def after_playing(error):
-                if error:
-                    self.logger.error(f"播放出错: {error}")
-                # 通知队列管理器歌曲播放完成（用于重复检测）
-                queue_manager = self.get_queue_manager(guild_id)
-                queue_manager.notify_song_finished(song)
-                # 清理播放时间跟踪
-                self._cleanup_playback_tracking(guild_id)
-                playback_finished.set()
+            # 播放期间保护该文件不被缓存淘汰（键含路径：上一首的结束回调不会误释放这一首）
+            cache_key = (guild_id, file_path)
+            after_playing = self._make_after_callback(guild_id, song, playback_finished, cache_key=cache_key)
+            # 预取的文件可能在一整首歌之前写入：开始播放时刷新 LRU 时间，并在播放期间保护
+            self.cache_manager.record_use(file_path)
+            self.cache_manager.protect(cache_key, file_path)
+            self._current_audio_files[guild_id] = file_path
 
             # 开始播放
             success = await self.voice_manager.play_audio(guild_id, audio_source, after_playing)
             if not success:
+                self.cache_manager.release(cache_key)
                 return
 
             # 记录播放开始时间
@@ -626,18 +935,17 @@ class PlaybackEngine(IPlaybackEngine):
             else:
                 self.logger.warning(f"⚠️ 服务器 {guild_id} 没有设置文本频道，无法显示歌曲信息")
 
-            # 检查下一首歌曲的点歌人状态并发送通知（如果配置启用）
+            # 后台预取下一首，并检查下一首歌曲的点歌人状态（如果配置启用）
+            self._schedule_prefetch(guild_id)
             await self._check_and_notify_next_song(guild_id)
 
             # 等待播放完成
             await playback_finished.wait()
 
-            # 清理音频文件
-            self._current_audio_files[guild_id] = file_path
-
         except Exception as e:
             self.logger.error(f"播放音频文件失败: {e}")
             self._cleanup_playback_tracking(guild_id)
+            self.cache_manager.release((guild_id, file_path))
 
     async def _resolve_playable_url(self, url: str) -> Optional[str]:
         """
@@ -699,16 +1007,7 @@ class PlaybackEngine(IPlaybackEngine):
 
             # 播放完成事件
             playback_finished = asyncio.Event()
-
-            def after_playing(error):
-                if error:
-                    self.logger.error(f"播放出错: {error}")
-                # 通知队列管理器歌曲播放完成（用于重复检测）
-                queue_manager = self.get_queue_manager(guild_id)
-                queue_manager.notify_song_finished(song)
-                # 清理播放时间跟踪
-                self._cleanup_playback_tracking(guild_id)
-                playback_finished.set()
+            after_playing = self._make_after_callback(guild_id, song, playback_finished)
 
             # 开始播放
             success = await self.voice_manager.play_audio(guild_id, audio_source, after_playing)
@@ -731,7 +1030,8 @@ class PlaybackEngine(IPlaybackEngine):
             else:
                 self.logger.warning(f"⚠️ 服务器 {guild_id} 没有设置文本频道，无法显示歌曲信息")
 
-            # 检查下一首歌曲的点歌人状态并发送通知（如果配置启用）
+            # 后台预取下一首，并检查下一首歌曲的点歌人状态（如果配置启用）
+            self._schedule_prefetch(guild_id)
             await self._check_and_notify_next_song(guild_id)
 
             self.logger.info(f"正在播放: {song.title}")
@@ -753,17 +1053,15 @@ class PlaybackEngine(IPlaybackEngine):
             del self._total_paused_duration[guild_id]
 
     async def _cleanup_current_audio(self, guild_id: int) -> None:
-        """清理当前音频文件"""
-        if guild_id in self._current_audio_files:
-            file_path = self._current_audio_files[guild_id]
-            try:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                    self.logger.debug(f"清理音频文件: {file_path}")
-            except Exception as e:
-                self.logger.warning(f"清理音频文件失败: {e}")
-            finally:
-                del self._current_audio_files[guild_id]
+        """
+        释放当前歌曲文件的缓存保护
+
+        文件不再在跳过/跳转/停止时删除：重复点播可直接命中缓存，
+        容量由 TempCacheManager 统一按 LRU 控制。
+        """
+        file_path = self._current_audio_files.pop(guild_id, None)
+        if file_path:
+            self.cache_manager.release((guild_id, file_path))
 
     async def _check_and_notify_next_song(self, guild_id: int) -> None:
         """
@@ -789,7 +1087,7 @@ class PlaybackEngine(IPlaybackEngine):
             # 如果是原来的下首歌曲会导致没有通知的连锁反应
             queue_manager = self.get_queue_manager(guild_id)
             next_song = queue_manager.peek_next_song() # 获取下首
-            next_2_song = queue_manager.peek_next_song(2)  # 获取下下首歌曲
+            next_2_song = queue_manager.peek_next_song(1)  # 获取下下首歌曲（索引从 0 开始，0 为下一首）
 
             if not next_song:
                 self.logger.debug(f"📭 没有下一首歌曲 - 服务器 {guild_id}")

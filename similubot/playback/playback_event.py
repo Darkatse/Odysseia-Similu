@@ -246,6 +246,34 @@ class PlaybackEvent:
         except Exception as e:
             self.logger.error(f"❌ 发送播放失败通知时出错: {e}", exc_info=True)
 
+    async def playback_paused_network(self, bot, guild_id, channel_id, failures: int, pause_seconds: int) -> None:
+        """
+        连续多首因网络问题下载失败时，通知频道播放将暂停一段时间后继续
+
+        Args:
+            bot: Discord机器人实例
+            guild_id: 服务器ID
+            channel_id: 文本频道ID
+            failures: 连续失败的歌曲数
+            pause_seconds: 暂停秒数
+        """
+        try:
+            embed = discord.Embed(
+                title="⏸️ 网络异常，暂停播放",
+                description=(
+                    f"已连续 {failures} 首因网络问题下载失败，"
+                    f"将在 {pause_seconds} 秒后继续播放队列中的下一首。"
+                ),
+                color=discord.Color.orange()
+            )
+            channel = bot.get_channel(channel_id)
+            if channel:
+                await channel.send(embed=embed)
+            else:
+                self.logger.warning(f"❌ 频道 {channel_id} 不存在，无法发送网络暂停通知")
+        except Exception as e:
+            self.logger.error(f"❌ 发送网络暂停通知时出错: {e}", exc_info=True)
+
     async def your_song_notification(self, bot, guild_id, channel_id, song, interval) -> None:
         """
         发送轮到你的歌的提醒通知
