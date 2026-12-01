@@ -1,275 +1,137 @@
-"""Tests for Catbox audio integration."""
+"""
+Catbox 集成测试
+
+覆盖点歌（提取信息时下载）与播放（PlaybackEngine 通过 download_audio(song.url) 取本地文件）
+两个阶段的衔接，以及经由 AudioProviderFactory 的完整调用路径。
+网络请求全部指向本地模拟服务器（见 tests/test_catbox_provider.py）。
+"""
+
+import os
+from unittest.mock import MagicMock
 
 import pytest
-import asyncio
-from unittest.mock import Mock, AsyncMock, patch
-import aiohttp
 
-from similubot.music.catbox_client import CatboxClient, CatboxAudioInfo
-from similubot.music.audio_source import UnifiedAudioInfo, AudioSourceType
-from similubot.music.music_player import MusicPlayer
+from similubot.provider.provider_factory import AudioProviderFactory
+from tests.test_catbox_provider import (  # noqa: F401  (catbox_server 是 fixture)
+    LocalCatboxProvider,
+    catbox_server,
+    local_request_url,
+    make_wav,
+)
 
 
-class TestCatboxClient:
-    """Test cases for CatboxClient."""
+@pytest.fixture
+def temp_dir(tmp_path):
+    path = tmp_path / "temp"
+    path.mkdir()
+    return str(path)
 
-    def setup_method(self):
-        """Set up test fixtures."""
-        self.catbox_client = CatboxClient()
 
-    def test_is_catbox_url_valid(self):
-        """Test valid Catbox URL detection."""
-        valid_urls = [
-            "https://files.catbox.moe/abc123.mp3",
-            "https://files.catbox.moe/xyz789.wav",
-            "https://files.catbox.moe/test.ogg",
-            "https://files.catbox.moe/audio.m4a",
-            "https://files.catbox.moe/music.flac"
-        ]
-        
-        for url in valid_urls:
-            assert self.catbox_client.is_catbox_url(url), f"Should detect {url} as valid Catbox URL"
+@pytest.fixture
+def provider(temp_dir, catbox_server):
+    return LocalCatboxProvider(temp_dir, catbox_server.base_url)
 
-    def test_is_catbox_url_invalid(self):
-        """Test invalid Catbox URL detection."""
-        invalid_urls = [
-            "https://youtube.com/watch?v=abc123",
-            "https://files.catbox.moe/test.txt",  # Not audio format
-            "https://files.catbox.moe/test.mp4",  # Video format
-            "https://example.com/audio.mp3",      # Wrong domain
-            "not_a_url",
-            "",
-            "https://files.catbox.moe/",          # No file
-        ]
-        
-        for url in invalid_urls:
-            assert not self.catbox_client.is_catbox_url(url), f"Should not detect {url} as valid Catbox URL"
 
-    def test_extract_filename_from_url(self):
-        """Test filename extraction from Catbox URLs."""
-        test_cases = [
-            ("https://files.catbox.moe/abc123.mp3", "abc123"),
-            ("https://files.catbox.moe/my_song.wav", "my_song"),
-            ("https://files.catbox.moe/test-audio.ogg", "test-audio"),
-        ]
-        
-        for url, expected_filename in test_cases:
-            result = self.catbox_client._extract_filename_from_url(url)
-            assert result == expected_filename, f"Expected {expected_filename}, got {result}"
+@pytest.fixture
+def factory(temp_dir, catbox_server, monkeypatch):
+    factory = AudioProviderFactory(temp_dir, config=MagicMock())
+    catbox = factory.get_provider_by_name('catbox')
+    monkeypatch.setattr(catbox, '_request_url', lambda url: local_request_url(catbox_server.base_url, url))
+    return factory
 
-    def test_get_file_format_from_url(self):
-        """Test file format extraction from Catbox URLs."""
-        test_cases = [
-            ("https://files.catbox.moe/abc123.mp3", "mp3"),
-            ("https://files.catbox.moe/my_song.WAV", "wav"),
-            ("https://files.catbox.moe/test-audio.OGG", "ogg"),
-        ]
-        
-        for url, expected_format in test_cases:
-            result = self.catbox_client._get_file_format_from_url(url)
-            assert result == expected_format, f"Expected {expected_format}, got {result}"
+
+class TestEnqueueThenPlay:
 
     @pytest.mark.asyncio
-    async def test_extract_audio_info_success(self):
-        """Test successful audio info extraction."""
-        test_url = "https://files.catbox.moe/test.mp3"
+    async def test_litterbox_song_still_plays_after_link_expires(self, provider, catbox_server):
+        catbox_server.files["/litter/q1w2e3.wav"] = make_wav(12)
 
-        # Mock HTTP response
-        mock_response = AsyncMock()
-        mock_response.status = 200
-        mock_response.headers = {'content-length': '5242880'}  # 5MB
+        # 点歌：下载到本地
+        info, error = await provider.extract_audio_info_detailed("https://litter.catbox.moe/q1w2e3.wav")
+        assert error is None
+        assert os.path.isfile(info.file_path)
 
-        with patch.object(self.catbox_client, '_get_session') as mock_get_session:
-            mock_session = AsyncMock()
-            mock_session.head.return_value = mock_response
-            mock_get_session.return_value = mock_session
+        # 排队期间临时链接过期
+        catbox_server.status["/litter/q1w2e3.wav"] = 404
+        requests_before = len(catbox_server.range_requests) + len(catbox_server.full_requests)
 
-            result = await self.catbox_client.extract_audio_info(test_url)
+        # 播放：PlaybackEngine 使用 song.url（即 info.url）调用 download_audio
+        success, played, error = await provider.download_audio(info.url)
 
-            assert result is not None
-            assert isinstance(result, CatboxAudioInfo)
-            assert result.title == "test"
-            assert result.file_path == test_url
-            assert result.url == test_url
-            assert result.uploader == "Catbox"
-            assert result.file_size == 5242880
-            assert result.file_format == "mp3"
+        assert success is True
+        assert error is None
+        assert played.file_path == info.file_path
+        assert played.duration == 12
+        assert len(catbox_server.range_requests) + len(catbox_server.full_requests) == requests_before
 
     @pytest.mark.asyncio
-    async def test_extract_audio_info_invalid_url(self):
-        """Test audio info extraction with invalid URL."""
-        invalid_url = "https://youtube.com/watch?v=abc123"
-        
-        result = await self.catbox_client.extract_audio_info(invalid_url)
-        assert result is None
+    async def test_redownloads_after_local_file_was_cleaned_up(self, provider, catbox_server):
+        catbox_server.files["/files/a1b2c3.wav"] = make_wav(5)
+
+        info, error = await provider.extract_audio_info_detailed("https://files.catbox.moe/a1b2c3.wav")
+        assert error is None
+        os.remove(info.file_path)  # 例如跳过歌曲时 PlaybackEngine 清理了文件
+
+        success, played, error = await provider.download_audio(info.url)
+
+        assert success is True
+        assert os.path.isfile(played.file_path)
+        assert catbox_server.full_requests == ["/files/a1b2c3.wav", "/files/a1b2c3.wav"]
 
     @pytest.mark.asyncio
-    async def test_validate_audio_file_success(self):
-        """Test successful audio file validation."""
-        test_url = "https://files.catbox.moe/test.mp3"
+    async def test_expired_link_without_local_file_reports_reason(self, provider, catbox_server):
+        catbox_server.files["/litter/z9y8x7.wav"] = make_wav(5)
 
-        # Mock HTTP response
-        mock_response = AsyncMock()
-        mock_response.status = 200
-        mock_response.headers = {'content-length': '5242880'}
+        info, error = await provider.extract_audio_info_detailed("https://litter.catbox.moe/z9y8x7.wav")
+        assert error is None
+        os.remove(info.file_path)
+        catbox_server.status["/litter/z9y8x7.wav"] = 404
 
-        with patch.object(self.catbox_client, '_get_session') as mock_get_session:
-            mock_session = AsyncMock()
-            mock_session.head.return_value = mock_response
-            mock_get_session.return_value = mock_session
+        success, played, error = await provider.download_audio(info.url)
 
-            success, audio_info, error = await self.catbox_client.validate_audio_file(test_url)
+        assert success is False
+        assert played is None
+        assert "临时链接已过期" in error
 
-            assert success is True
-            assert audio_info is not None
-            assert error is None
-            assert isinstance(audio_info, CatboxAudioInfo)
 
-    def test_format_file_size(self):
-        """Test file size formatting."""
-        test_cases = [
-            (1024, "1.0 KB"),
-            (1048576, "1.0 MB"),
-            (1073741824, "1.0 GB"),
-            (512, "512 B"),
-            (None, "Unknown size"),
-        ]
-        
-        for size_bytes, expected in test_cases:
-            result = self.catbox_client.format_file_size(size_bytes)
-            assert result == expected, f"Expected {expected}, got {result}"
+class TestFactoryIntegration:
+
+    @pytest.mark.parametrize("text", [
+        "https://files.catbox.moe/abc123.mp3",
+        "https://litter.catbox.moe/abc123.wav",
+        "https://catbox.moe/abc123.flac",
+    ])
+    def test_factory_routes_catbox_urls(self, factory, text):
+        provider = factory.detect_provider_for_url(text)
+        assert provider is not None
+        assert provider.name == "Catbox"
+
+    def test_factory_does_not_route_lookalike_hosts(self, factory):
+        provider = factory.detect_provider_for_url("https://catbox.moe.evil.com/abc123.mp3")
+        assert provider is None or provider.name != "Catbox"
 
     @pytest.mark.asyncio
-    async def test_user_agent_spoofing(self):
-        """Test that User-Agent spoofing is properly configured."""
-        # Test User-Agent string
-        assert hasattr(self.catbox_client, 'USER_AGENT')
-        assert 'Mozilla' in self.catbox_client.USER_AGENT
-        assert 'Chrome' in self.catbox_client.USER_AGENT
+    async def test_extract_and_download_through_factory(self, factory, catbox_server, temp_dir):
+        catbox_server.files["/litter/k8j7h6.wav"] = make_wav(9)
 
-        # Test session creation with headers
-        session = await self.catbox_client._get_session()
-        assert session is not None
+        info, error = await factory.extract_audio_info_detailed("https://litter.catbox.moe/k8j7h6.wav?src=share")
 
-        # Check that User-Agent is in default headers
-        default_headers = dict(session._default_headers)
-        assert 'User-Agent' in default_headers
-        assert default_headers['User-Agent'] == self.catbox_client.USER_AGENT
+        assert error is None
+        assert info.url == "https://litter.catbox.moe/k8j7h6.wav"
+        assert info.duration == 9
+        assert info.file_path == os.path.join(temp_dir, "catbox_litter_k8j7h6.wav")
 
-        # Check that browser-like headers are present
-        expected_headers = ['Accept', 'Accept-Language', 'Accept-Encoding', 'DNT', 'Connection']
-        for header in expected_headers:
-            assert header in default_headers, f"Missing browser header: {header}"
+        catbox_server.status["/litter/k8j7h6.wav"] = 404
+        success, played, error = await factory.download_audio(info.url)
 
-        # Test additional request headers
-        test_url = "https://files.catbox.moe/test.mp3"
-        additional_headers = self.catbox_client._get_request_headers(test_url)
+        assert success is True
+        assert played.file_path == info.file_path
 
-        assert 'Referer' in additional_headers
-        assert 'Origin' in additional_headers
-        assert additional_headers['Referer'] == 'https://catbox.moe/'
-        assert additional_headers['Origin'] == 'https://catbox.moe'
+    @pytest.mark.asyncio
+    async def test_factory_surfaces_catbox_reason(self, factory, catbox_server):
+        catbox_server.files["/files/empty9.mp3"] = b""
 
-    def teardown_method(self):
-        """Clean up after tests."""
-        # Note: cleanup is async but we can't await in teardown_method
-        # The session will be cleaned up automatically when the test ends
-        pass
+        info, error = await factory.extract_audio_info_detailed("https://files.catbox.moe/empty9.mp3")
 
-
-class TestUnifiedAudioInfo:
-    """Test cases for UnifiedAudioInfo."""
-
-    def test_from_catbox_info(self):
-        """Test creating UnifiedAudioInfo from CatboxAudioInfo."""
-        catbox_info = CatboxAudioInfo(
-            title="Test Song",
-            duration=180,
-            file_path="https://files.catbox.moe/test.mp3",
-            url="https://files.catbox.moe/test.mp3",
-            uploader="Catbox",
-            file_size=5242880,
-            file_format="mp3"
-        )
-        
-        unified_info = UnifiedAudioInfo.from_catbox_info(catbox_info)
-        
-        assert unified_info.title == "Test Song"
-        assert unified_info.duration == 180
-        assert unified_info.source_type == AudioSourceType.CATBOX
-        assert unified_info.file_size == 5242880
-        assert unified_info.file_format == "mp3"
-        assert unified_info.is_catbox() is True
-        assert unified_info.is_youtube() is False
-        assert unified_info.is_streaming() is True
-
-    def test_get_display_info_catbox(self):
-        """Test display info for Catbox audio."""
-        catbox_info = CatboxAudioInfo(
-            title="Test Song",
-            duration=180,
-            file_path="https://files.catbox.moe/test.mp3",
-            url="https://files.catbox.moe/test.mp3",
-            uploader="Catbox",
-            file_size=5242880,
-            file_format="mp3"
-        )
-        
-        unified_info = UnifiedAudioInfo.from_catbox_info(catbox_info)
-        display_info = unified_info.get_display_info()
-        
-        assert display_info['title'] == "Test Song"
-        assert display_info['source'] == "Catbox"
-        assert display_info['file_size'] == "5.0 MB"
-        assert display_info['format'] == "MP3"
-
-
-class TestMusicPlayerIntegration:
-    """Test cases for MusicPlayer Catbox integration."""
-
-    def setup_method(self):
-        """Set up test fixtures."""
-        self.mock_bot = Mock()
-        self.music_player = MusicPlayer(self.mock_bot)
-
-    def test_detect_audio_source_type(self):
-        """Test audio source type detection."""
-        test_cases = [
-            ("https://www.youtube.com/watch?v=abc123", AudioSourceType.YOUTUBE),
-            ("https://files.catbox.moe/test.mp3", AudioSourceType.CATBOX),
-            ("https://example.com/audio.mp3", None),
-        ]
-        
-        for url, expected_type in test_cases:
-            result = self.music_player.detect_audio_source_type(url)
-            assert result == expected_type, f"Expected {expected_type}, got {result} for {url}"
-
-    def test_is_supported_url(self):
-        """Test supported URL detection."""
-        supported_urls = [
-            "https://www.youtube.com/watch?v=abc123",
-            "https://files.catbox.moe/test.mp3",
-            "https://files.catbox.moe/audio.wav",
-        ]
-        
-        unsupported_urls = [
-            "https://example.com/audio.mp3",
-            "not_a_url",
-            "https://files.catbox.moe/test.txt",
-        ]
-        
-        for url in supported_urls:
-            assert self.music_player.is_supported_url(url), f"Should support {url}"
-            
-        for url in unsupported_urls:
-            assert not self.music_player.is_supported_url(url), f"Should not support {url}"
-
-    def teardown_method(self):
-        """Clean up after tests."""
-        # Note: cleanup is async but we can't await in teardown_method
-        # The music player will be cleaned up automatically when the test ends
-        pass
-
-
-if __name__ == "__main__":
-    pytest.main([__file__])
+        assert info is None
+        assert "0 字节" in error
