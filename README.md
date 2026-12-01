@@ -23,8 +23,9 @@
 
 ## 系统要求
 
-- Python 3.8 或更高版本
+- Python 3.11 或更高版本（yt-dlp 要求）
 - FFmpeg（必须安装并添加到系统 PATH）
+- Node.js 20+（yt-dlp 解析 YouTube 所需的 JS 运行时，需在 PATH 中；也可在配置 `ytdlp.js_runtime` 中改用 deno）
 - Discord 机器人令牌
 - 稳定的网络连接
 
@@ -220,9 +221,9 @@ pytest
 
 ### 核心依赖库
 - [discord.py](https://github.com/Rapptz/discord.py) - Python Discord API 封装库
-- [pytubefix](https://github.com/JuanBindez/pytubefix) - YouTube 视频下载库
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) - YouTube / Bilibili 音频提取与下载
 - [FFmpeg](https://ffmpeg.org/) - 音频/视频处理工具
-- [bilibili-api-python](https://github.com/nemo2011/bilibili-api) Python Bilibili API库
+- [mutagen](https://github.com/quodlibet/mutagen) - 音频文件元数据解析
 
 ### 网易云音乐支持
 - [保罗 API](https://api.paugram.com/help/netease) - 提供网易云音乐 API 代理服务，解决海外访问限制

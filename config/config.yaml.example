@@ -49,33 +49,16 @@ playback:
                             # 设置为 false 可禁用对不在语音频道的用户的提前通知
                             # 默认: true（启用通知）
 
-  # YouTube PoToken 配置（绕过机器人检测）
-  youtube:
-    # 自动机器人检测处理
-    auto_fallback_on_bot_detection: true  # 当检测到机器人时自动尝试备用方法
-
-    # PoToken 设置
-    potoken:
-      enabled: false  # 设置为 true 启用 PoToken 使用
-      auto_generate: true  # 使用 nodejs 自动生成 PoToken（需要安装 nodejs）
-      client: "WEB"  # PoToken 客户端类型："WEB"、"WEB_EMBED"、"ANDROID"、"MWEB"
-
-      # 手动 PoToken 配置（当 auto_generate 为 false 时使用）
-      manual:
-        visitor_data: ""  # 手动 visitorData（留空则提示输入）
-        po_token: ""  # 手动 PoToken（留空则提示输入）
-
-      # PoToken 缓存
-      cache_enabled: true  # 缓存 PoToken 和 visitorData 以供重复使用
-
-    # 备用配置
-    fallback:
-      # 机器人检测发生时的备用链：
-      # 1. 切换到 WEB 客户端并自动生成 PoToken（如果有 nodejs）
-      # 2. 使用手动 PoToken（如果已配置）
-      # 3. 提示手动输入 PoToken
-      use_web_client: true  # 尝试 WEB 客户端作为第一备用方案
-      prompt_for_manual_potoken: false  # 提示手动 PoToken 作为最后手段（不推荐用于机器人）
+# yt-dlp 配置（YouTube / Bilibili 音频提取）
+ytdlp:
+  js_runtime: "node"      # YouTube 需要 JS 运行时解题：node（需 Node.js 20+）/ deno / bun / quickjs
+  js_runtime_path: ""     # 留空则在 PATH 中查找对应可执行文件
+  cookies_file: ""        # 可选：Netscape 格式 cookies.txt（YouTube 持续风控时可配置）
+  proxies:                # 可选：按平台设置代理，例如 "socks5://127.0.0.1:1080"；留空为直连
+    youtube: ""           # 服务器 IP 被 YouTube 风控（Sign in to confirm you're not a bot）时可配置
+    bilibili: ""          # B站一般保持直连
+  max_concurrent: 2       # 同时进行的 yt-dlp 任务数上限
+  http_chunk_size: 8388608  # 分块下载大小（字节）；B站 CDN 需要有界 Range 请求，不要设为 0
 
 # 重复检测和队列公平性配置
 duplicate_detection:
