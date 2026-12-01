@@ -6,10 +6,10 @@
 
 import logging
 from abc import ABC
-from typing import Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 from similubot.core.interfaces import IAudioProvider, AudioInfo
 from similubot.progress.base import ProgressCallback
-from .errors import ProviderError, ErrorKind
+from .errors import ProviderError, ProviderMessage, ErrorKind
 
 
 class BaseAudioProvider(IAudioProvider, ABC):
@@ -67,12 +67,32 @@ class BaseAudioProvider(IAudioProvider, ABC):
         """
         return url
 
-    def _on_operation_result(self, operation: str, url: str, success: bool, kind: Optional[str] = None) -> None:
+    def cache_file_prefixes(self, url: str) -> List[str]:
+        """
+        该（规范化）链接在临时目录中对应缓存文件的文件名前缀
+
+        供缓存管理器保护队列中歌曲的文件；无法确定时返回空列表。纯计算，不做 IO。
+        """
+        return []
+
+    # 操作结果监听器：(提供者名称, 操作, url, 是否成功, 错误类别, 技术细节) -> None
+    # 由工厂统一挂载（运维告警统计），默认不挂
+    operation_listener: Optional[Callable[..., None]] = None
+
+    def _on_operation_result(self, operation: str, url: str, success: bool,
+                             kind: Optional[str] = None, detail: Optional[str] = None) -> None:
         """
         操作结果钩子（提取/下载）
 
-        供运维统计（如连续失败告警）使用，默认不做任何事。
+        在事件循环线程中调用，转发给 operation_listener；监听器异常不影响主流程。
         """
+        listener = self.operation_listener
+        if listener is None:
+            return None
+        try:
+            listener(self.name, operation, url, success, kind, detail)
+        except Exception as e:  # pragma: no cover - 防御
+            self.logger.debug(f"操作结果监听器出错: {e}")
         return None
 
     async def extract_audio_info_detailed(self, url: str) -> Tuple[Optional[AudioInfo], Optional[str]]:
@@ -95,17 +115,17 @@ class BaseAudioProvider(IAudioProvider, ABC):
                 return audio_info, None
 
             self.logger.warning(f"{self.name} 音频信息提取返回空结果: {url}")
-            self._on_operation_result("extract", url, False, ErrorKind.UNKNOWN)
-            return None, f"无法获取 {self.name} 音频信息"
+            self._on_operation_result("extract", url, False, ErrorKind.UNKNOWN, "提取返回空结果")
+            return None, ProviderMessage(f"无法获取 {self.name} 音频信息", ErrorKind.UNKNOWN)
 
         except ProviderError as e:
             self.logger.warning(f"{self.name} 音频信息提取失败 [{e.kind}] - {url}: {e.detail or e.user_message}")
-            self._on_operation_result("extract", url, False, e.kind)
-            return None, e.user_message
+            self._on_operation_result("extract", url, False, e.kind, e.detail or e.user_message)
+            return None, ProviderMessage(e.user_message, e.kind)
         except Exception as e:
             self._log_extraction_error(url, e)
-            self._on_operation_result("extract", url, False, ErrorKind.UNKNOWN)
-            return None, f"无法获取 {self.name} 音频信息"
+            self._on_operation_result("extract", url, False, ErrorKind.UNKNOWN, f"{type(e).__name__}: {e}")
+            return None, ProviderMessage(f"无法获取 {self.name} 音频信息", ErrorKind.UNKNOWN)
 
     async def extract_audio_info(self, url: str) -> Optional[AudioInfo]:
         """
@@ -142,18 +162,19 @@ class BaseAudioProvider(IAudioProvider, ABC):
 
             error_msg = error or f"{self.name} 音频下载失败"
             self.logger.warning(error_msg)
-            self._on_operation_result("download", url, False, ErrorKind.UNKNOWN)
-            return False, None, error_msg
+            kind = getattr(error_msg, "kind", None) or ErrorKind.UNKNOWN
+            self._on_operation_result("download", url, False, kind, str(error_msg))
+            return False, None, ProviderMessage(error_msg, kind)
 
         except ProviderError as e:
             self.logger.warning(f"{self.name} 音频下载失败 [{e.kind}] - {url}: {e.detail or e.user_message}")
-            self._on_operation_result("download", url, False, e.kind)
-            return False, None, e.user_message
+            self._on_operation_result("download", url, False, e.kind, e.detail or e.user_message)
+            return False, None, ProviderMessage(e.user_message, e.kind)
         except Exception as e:
             # 原始异常可能包含本地路径等内部信息，只记录日志，不展示给用户
             self._log_download_error(url, e)
-            self._on_operation_result("download", url, False, ErrorKind.UNKNOWN)
-            return False, None, f"{self.name} 音频下载失败"
+            self._on_operation_result("download", url, False, ErrorKind.UNKNOWN, f"{type(e).__name__}: {e}")
+            return False, None, ProviderMessage(f"{self.name} 音频下载失败", ErrorKind.UNKNOWN)
     
     # 抽象方法，由子类实现
     async def _extract_audio_info_impl(self, url: str) -> Optional[AudioInfo]:

@@ -15,7 +15,7 @@ import hashlib
 import os
 import re
 import uuid
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple, Dict, Any, List
 from urllib.parse import urlparse
 
 import aiohttp
@@ -166,6 +166,20 @@ class NetEaseProvider(BaseAudioProvider):
         if song_id:
             return canonical_song_url(song_id)
         return url
+
+    def cache_file_prefixes(self, url: str) -> List[str]:
+        """缓存文件名前缀：歌曲为 netease_{id}_，CDN 直链为 netease_direct_{md5}"""
+        song_id = self.api_client.parse_song_id(url)
+        if song_id:
+            return [f"netease_{song_id}_"]
+        if is_netease_cdn_audio_url(url):
+            return [os.path.basename(self._direct_file_path(url))]
+        return []
+
+    def _direct_file_path(self, url: str) -> str:
+        """CDN 直链（降级模式）的本地缓存路径"""
+        url_key = hashlib.md5(url.split('?', 1)[0].encode('utf-8')).hexdigest()[:16]
+        return os.path.join(self.temp_dir, f"netease_direct_{url_key}.mp3")
 
     def _extract_song_id(self, url: str) -> Optional[str]:
         """
@@ -474,8 +488,7 @@ class NetEaseProvider(BaseAudioProvider):
         progress_tracker: Optional[ProgressCallback] = None
     ) -> Tuple[bool, Optional[AudioInfo], Optional[str]]:
         """下载无法提取ID的 CDN 直链（降级模式）"""
-        url_key = hashlib.md5(url.split('?', 1)[0].encode('utf-8')).hexdigest()[:16]
-        file_path = os.path.join(self.temp_dir, f"netease_direct_{url_key}.mp3")
+        file_path = self._direct_file_path(url)
 
         audio_info = await self._extract_audio_info_from_direct_url(url)
         if not audio_info:

@@ -230,6 +230,9 @@ class YtDlpAudioProvider(BaseAudioProvider):
             "overwrites": False,
             # 不续传残留的 .part（可能来自被中断的下载或不同格式）
             "continuedl": False,
+            # 不用服务器 Last-Modified 改写文件时间：缓存管理器以 mtime 作为 LRU 时间，
+            # 若沿用上传时间，新下载的文件会被当成“最旧”而优先淘汰
+            "updatetime": False,
             "logger": _YtDlpLogger(self.logger),
         }
         if not download:
@@ -251,6 +254,10 @@ class YtDlpAudioProvider(BaseAudioProvider):
     def canonical_url_from_info(self, info: Dict[str, Any], requested_url: str) -> str:
         """从 yt-dlp 结果生成规范化 URL"""
         return info.get("webpage_url") or requested_url
+
+    def cache_file_prefixes(self, url: str) -> List[str]:
+        """该链接对应缓存文件名的前缀（outtmpl 为 {FILE_PREFIX}_{id}.{ext}，带点避免 BV 号误匹配分P）"""
+        return [f"{self.FILE_PREFIX}_{key}." for key in self.cache_keys_from_url(url)]
 
     # ------------------------------------------------------------------
     # yt-dlp 调用

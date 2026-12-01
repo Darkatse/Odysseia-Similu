@@ -224,6 +224,8 @@ def test_build_options_defaults(temp_dir):
     assert options["outtmpl"] == os.path.join(temp_dir, "youtube_%(id)s.%(ext)s")
     assert "cookiefile" not in options
     assert "skip_download" not in options
+    # 文件 mtime 是缓存 LRU 时间，不能被改成服务器的 Last-Modified（否则新下载的文件最先被淘汰）
+    assert options["updatetime"] is False
     assert provider.build_ydl_options(download=False)["skip_download"] is True
 
 
@@ -299,13 +301,29 @@ async def test_extract_error_is_classified(temp_dir, fake_ydl):
     fake_ydl.result = Exception("ERROR: [youtube] x: Sign in to confirm you're not a bot")
     provider = YouTubeProvider(temp_dir)
     kinds = []
-    provider._on_operation_result = lambda op, url, ok, kind=None: kinds.append((op, ok, kind))
+    provider._on_operation_result = lambda op, url, ok, kind=None, detail=None: kinds.append((op, ok, kind))
 
     info, error = await provider.extract_audio_info_detailed("https://youtu.be/D_IsZ3-BUNY")
 
     assert info is None
     assert "风控" in error
+    assert error.kind == ErrorKind.ENVIRONMENT  # 消息携带错误类别，供播放循环区分网络错误
     assert kinds == [("extract", False, ErrorKind.ENVIRONMENT)]
+
+
+@pytest.mark.asyncio
+async def test_operation_listener_receives_detail(temp_dir, fake_ydl):
+    fake_ydl.result = Exception("ERROR: [youtube] x: Sign in to confirm you're not a bot")
+    provider = YouTubeProvider(temp_dir)
+    calls = []
+    provider.operation_listener = lambda *args: calls.append(args)
+
+    await provider.extract_audio_info_detailed("https://youtu.be/D_IsZ3-BUNY")
+
+    assert len(calls) == 1
+    name, op, url, ok, kind, detail = calls[0]
+    assert (name, op, ok, kind) == ("YouTube", "extract", False, ErrorKind.ENVIRONMENT)
+    assert "not a bot" in detail
 
 
 @pytest.mark.asyncio

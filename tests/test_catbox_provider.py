@@ -132,7 +132,7 @@ class LocalCatboxProvider(CatboxProvider):
     def _request_url(self, url: str) -> str:
         return local_request_url(self.base_url, url)
 
-    def _on_operation_result(self, operation, url, success, kind=None):
+    def _on_operation_result(self, operation, url, success, kind=None, detail=None):
         self.results.append((operation, success, kind))
 
 

@@ -9,9 +9,10 @@
 """
 
 import dataclasses
+import logging
 import time
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from similubot.core.interfaces import AudioInfo, IAudioProvider
 from similubot.utils.config_manager import ConfigManager
@@ -65,6 +66,45 @@ class AudioProviderFactory:
         }
 
         self._metadata_cache: "OrderedDict[str, Tuple[float, AudioInfo]]" = OrderedDict()
+
+        # 本地文件使用观察者：任何返回本地文件的提取/下载成功后调用（缓存管理器据此记账与更新 LRU）
+        self._file_observer: Optional[Callable[[str], None]] = None
+        self.logger = logging.getLogger("similubot.provider.factory")
+
+    # ------------------------------------------------------------------
+    # 运维挂载点
+    # ------------------------------------------------------------------
+
+    def set_operation_listener(self, listener: Optional[Callable[..., None]]) -> None:
+        """为所有提供者挂载操作结果监听器（见 BaseAudioProvider.operation_listener）"""
+        for provider in self._providers:
+            if hasattr(provider, "operation_listener"):
+                provider.operation_listener = listener
+
+    def set_file_observer(self, observer: Optional[Callable[[str], None]]) -> None:
+        """设置本地文件使用观察者"""
+        self._file_observer = observer
+
+    def _observe(self, info: Optional[AudioInfo]) -> None:
+        path = getattr(info, "file_path", None) if info else None
+        if not path or not self._file_observer or not isinstance(path, str):
+            return
+        try:
+            self._file_observer(path)
+        except Exception as e:  # pragma: no cover - 防御
+            self.logger.debug(f"文件观察者出错: {e}")
+
+    def cache_file_prefixes(self, url: str) -> List[str]:
+        """链接对应的缓存文件名前缀（纯计算，无 IO）；无法确定时返回空列表"""
+        try:
+            normalized, provider = self.resolve_input(url)
+            if not provider or not normalized:
+                return []
+            getter = getattr(provider, "cache_file_prefixes", None)
+            prefixes = getter(normalized) if callable(getter) else []
+            return [p for p in prefixes if isinstance(p, str) and p]
+        except Exception:
+            return []
 
     # ------------------------------------------------------------------
     # 提供者查询
@@ -197,6 +237,7 @@ class AudioProviderFactory:
 
         cached = self._cache_get(normalized)
         if cached:
+            self._observe(cached)
             return cached, None
 
         detailed = getattr(provider, "extract_audio_info_detailed", None)
@@ -208,6 +249,7 @@ class AudioProviderFactory:
 
         if info:
             self._cache_put([normalized, info.url], info)
+            self._observe(info)
             return dataclasses.replace(info), None
         return None, error or "无法获取音频信息"
 
@@ -227,7 +269,14 @@ class AudioProviderFactory:
         if not provider or not normalized:
             return False, None, "不支持的URL格式"
 
-        return await provider.download_audio(normalized, progress_callback)
+        result = await provider.download_audio(normalized, progress_callback)
+        try:
+            success, info = result[0], result[1]
+        except (TypeError, IndexError):
+            return result
+        if success and info:
+            self._observe(info)
+        return result
 
     # ------------------------------------------------------------------
     # 统计与清理

@@ -207,6 +207,11 @@ class CatboxProvider(BaseAudioProvider):
         """下载文件在本地的保存路径"""
         return os.path.join(self.temp_dir, f"catbox_{target.host_tag}_{target.name}.{target.ext}")
 
+    def cache_file_prefixes(self, url: str) -> List[str]:
+        """队列中的 Catbox 歌曲对应的本地文件名（入队时已下载，临时链接过期后无法重下）"""
+        target = self._parse_url(url)
+        return [os.path.basename(self._local_path(target))] if target else []
+
     # ------------------------------------------------------------------
     # 错误构造
     # ------------------------------------------------------------------

@@ -37,3 +37,24 @@ class ProviderError(Exception):
 
     def __str__(self) -> str:
         return self.user_message
+
+
+class ProviderMessage(str):
+    """
+    携带错误类别的面向用户消息
+
+    是 str 的子类：现有代码把它当普通字符串展示/比较都不受影响；
+    需要区分错误类别的地方（如播放循环的网络重试与熔断）读取 `.kind`。
+    """
+
+    kind: str
+
+    def __new__(cls, message: str, kind: str = ErrorKind.UNKNOWN):
+        obj = super().__new__(cls, message)
+        obj.kind = kind if kind in ErrorKind.ALL else ErrorKind.UNKNOWN
+        return obj
+
+
+def error_kind_of(message) -> Optional[str]:
+    """读取消息的错误类别；普通字符串或 None 返回 None"""
+    return getattr(message, "kind", None)

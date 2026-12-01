@@ -5,6 +5,7 @@
 并被规范化，以保证抽卡与队列恢复不受影响。
 """
 
+import os
 import tempfile
 from unittest.mock import AsyncMock, MagicMock
 
@@ -150,3 +151,70 @@ async def test_unexpected_download_exception_is_not_shown_to_users(factory):
     youtube._download_audio_impl = boom
     ok, _, error = await factory.download_audio("https://youtu.be/D_IsZ3-BUNY")
     assert not ok and error == "YouTube 音频下载失败"
+
+
+# ----------------------------------------------------------------------
+# M2：缓存与运维挂载点
+# ----------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("https://youtu.be/D_IsZ3-BUNY?si=x", ["youtube_D_IsZ3-BUNY."]),
+        ("https://www.bilibili.com/video/BV1GJ411x7h7", ["bilibili_BV1GJ411x7h7.", "bilibili_BV1GJ411x7h7_p1."]),
+        ("https://www.bilibili.com/video/BV1GJ411x7h7?p=3", ["bilibili_BV1GJ411x7h7_p3."]),
+        ("https://b23.tv/F8cjmfB", []),  # 短链在解析前无法确定视频 ID
+        ("https://music.163.com/song?id=86365", ["netease_86365_"]),
+        ("https://files.catbox.moe/xugifs.mp3?download=1", ["catbox_files_xugifs.mp3"]),
+        ("https://litter.catbox.moe/vjhjc5hhv3oo03sr.mp3", ["catbox_litter_vjhjc5hhv3oo03sr.mp3"]),
+        ("https://t1.kugou.com/x", []),
+    ],
+)
+def test_cache_file_prefixes(factory, text, expected):
+    assert factory.cache_file_prefixes(text) == expected
+
+
+def test_netease_direct_link_prefix_matches_download_path(factory):
+    netease = factory.get_provider_by_name("netease")
+    url = "https://m801.music.126.net/20261201/abc/obj/x.mp3?vuutv=1"
+    prefixes = factory.cache_file_prefixes(url)
+    assert len(prefixes) == 1 and prefixes[0].startswith("netease_direct_")
+    assert prefixes[0] == os.path.basename(netease._direct_file_path(url))
+
+
+@pytest.mark.asyncio
+async def test_file_observer_sees_downloads_extracts_and_cache_hits(factory):
+    seen = []
+    factory.set_file_observer(seen.append)
+    catbox = factory.get_provider_by_name("catbox")
+    info = AudioInfo(title="t", duration=10, url="https://files.catbox.moe/abc123.mp3", uploader="u",
+                     file_path="/tmp/catbox_files_abc123.mp3")
+    catbox.extract_audio_info_detailed = AsyncMock(return_value=(info, None))
+    catbox.download_audio = AsyncMock(return_value=(True, info, None))
+
+    await factory.extract_audio_info_detailed("https://files.catbox.moe/abc123.mp3")
+    await factory.extract_audio_info_detailed("https://files.catbox.moe/abc123.mp3")  # 元数据缓存命中
+    await factory.download_audio("https://files.catbox.moe/abc123.mp3")
+
+    assert seen == ["/tmp/catbox_files_abc123.mp3"] * 3
+
+
+@pytest.mark.asyncio
+async def test_file_observer_not_called_on_failure_or_without_file(factory):
+    seen = []
+    factory.set_file_observer(seen.append)
+    youtube = factory.get_provider_by_name("youtube")
+    youtube.download_audio = AsyncMock(return_value=(False, None, "x"))
+    youtube.extract_audio_info_detailed = AsyncMock(
+        return_value=(AudioInfo(title="t", duration=1, url="https://www.youtube.com/watch?v=D_IsZ3-BUNY", uploader="u"), None)
+    )
+    await factory.download_audio("https://youtu.be/D_IsZ3-BUNY")
+    await factory.extract_audio_info_detailed("https://youtu.be/D_IsZ3-BUNY")
+    assert seen == []
+
+
+def test_operation_listener_is_installed_on_all_base_providers(factory):
+    listener = MagicMock()
+    factory.set_operation_listener(listener)
+    for name in ("youtube", "bilibili", "netease", "catbox", "soundcloud"):
+        assert factory.get_provider_by_name(name).operation_listener is listener
