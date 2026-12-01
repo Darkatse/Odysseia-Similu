@@ -1,4 +1,5 @@
 """重构后的 Odysseia-Similu 音乐机器人主实现"""
+import asyncio
 import logging
 import os
 from typing import Optional
@@ -53,6 +54,9 @@ class SimiluBot:
         """
         self.logger = logging.getLogger("similubot.bot")
         self.config = config
+
+        # 运维监控（Owner 私信告警 + 缓存维护），在首次 on_ready 时启动
+        self._health_monitor = None
 
         # Initialize dependency injection container
         self.container = DependencyContainer()
@@ -166,6 +170,7 @@ class SimiluBot:
                 "your_song_notification": self.playback_event.your_song_notification,
                 "song_added_notification": self.playback_event.song_added_notification,
                 "song_playback_failed": self.playback_event.song_playback_failed,
+                "playback_paused_network": self.playback_event.playback_paused_network,
             }
 
             for event_type, handler in event_mappings.items():
@@ -226,6 +231,58 @@ class SimiluBot:
 
         except Exception as e:
             self.logger.error(f"机器人就绪初始化失败: {e}", exc_info=True)
+        finally:
+            # 启动运维监控（含缓存维护：跳过/停止已不再删除文件，这是唯一的清理入口）。
+            # 放在 finally：前面的 Slash Commands 同步等步骤失败时也要启动；
+            # 放在队列恢复之后：首次维护能看到恢复出的队列，不会淘汰其中的文件。
+            # 断线重连会再次触发 on_ready，只启动一次。
+            self._start_health_monitor()
+
+    def _start_health_monitor(self) -> None:
+        """启动运维监控：缓存维护、磁盘检查、网易云会员巡检、yt-dlp 连续失败统计，异常通过私信提醒 owner"""
+        if self._health_monitor is not None:
+            return
+        try:
+            from similubot.core.health_monitor import HealthMonitor
+            from similubot.core.owner_notifier import OwnerNotifier
+
+            notifier = OwnerNotifier(self.bot, self.config.get('bot.owner_id'))
+            if not notifier.enabled:
+                self.logger.warning("未配置 bot.owner_id，运维告警只写入日志")
+
+            # 会员巡检是可选功能，出错不能拖垮缓存维护
+            member_auth = None
+            try:
+                from similubot.utils.netease_member import get_member_auth
+                member_auth = get_member_auth(self.config)
+            except Exception as e:
+                self.logger.warning(f"无法获取网易云会员认证管理器，跳过会员巡检: {e}")
+
+            monitor = HealthMonitor(
+                notifier,
+                self.config,
+                member_auth=member_auth,
+                cache_maintenance=self.playback_engine.run_cache_maintenance,
+                disk_path=self.playback_engine.temp_dir,
+            )
+            self.playback_engine.audio_provider_factory.set_operation_listener(monitor.on_provider_result)
+            monitor.start()
+            self._health_monitor = monitor
+            self.logger.info("✅ 运维监控已启动")
+        except Exception as e:
+            self.logger.error(f"启动运维监控失败: {e}", exc_info=True)
+            self._run_cache_maintenance_fallback()
+
+    def _run_cache_maintenance_fallback(self) -> None:
+        """运维监控无法启动时，至少执行一次缓存维护（扫描索引、清理残留分片、超限淘汰）"""
+        if getattr(self, "_cache_fallback_task", None) is not None:
+            return
+        try:
+            self._cache_fallback_task = asyncio.get_running_loop().create_task(
+                self.playback_engine.run_cache_maintenance()
+            )
+        except Exception as e:
+            self.logger.error(f"缓存维护兜底任务启动失败: {e}")
 
     async def _init_song_history_database(self) -> None:
         """初始化歌曲历史数据库"""
@@ -272,6 +329,10 @@ class SimiluBot:
         """关闭 Discord 机器人并清理资源。"""
         try:
             self.logger.info("🛑 正在关闭音乐机器人...")
+
+            # 停止运维监控
+            if self._health_monitor is not None:
+                await self._health_monitor.stop()
 
             # 清理音乐播放器（如果可用）
             if hasattr(self, 'music_player'):

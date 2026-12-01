@@ -59,7 +59,10 @@
 
 ### 基础配置
 - `discord.token`: Discord 机器人令牌
-- `download.temp_dir`: 临时文件存储目录
+- `download.temp_dir`: 临时文件存储目录（即音频缓存，跨重启保留）
+- `download.cache.max_size_gb`: 缓存容量上限（默认 10 GB，超过后按最久未播放淘汰）
+- `playback.prefetch_next`: 播放时后台预取下一首（默认开启）
+- `bot.owner_id`: 运维告警私信的接收人（Cookie 失效、yt-dlp 连续失败、磁盘不足等）
 
 ### 音乐播放配置
 - `music.enabled`: 是否启用音乐功能（默认：true）

@@ -21,7 +21,7 @@ import aiohttp
 import json
 import time
 import hashlib
-from typing import Dict, Optional, Tuple, Any, List
+from typing import Dict, Optional, Tuple, Any, List, ClassVar
 from urllib.parse import urlencode
 from dataclasses import dataclass, asdict
 
@@ -46,6 +46,32 @@ class MemberInfo:
     def is_expired(self, expiry_seconds: int) -> bool:
         """检查缓存是否过期"""
         return time.time() - self.last_check > expiry_seconds
+
+
+@dataclass
+class MemberProbe:
+    """
+    会员状态探测结果（供运维监控使用）
+
+    与 check_member_status 不同，探测结果会区分"Cookie 无效"和"网络/接口错误"，
+    便于判断是否需要提醒所有者更新 Cookie。
+
+    status 取值：
+    - "valid": Cookie 有效且账号有 VIP
+    - "no_vip": Cookie 有效但账号当前没有 VIP
+    - "invalid": Cookie 缺失或已失效（需要更新 MUSIC_U）
+    - "error": 网络、HTTP、JSON 或加密等错误，无法判断 Cookie 状态
+    - "disabled": 会员功能未启用
+    """
+    status: str
+    member_info: Optional[MemberInfo] = None
+    detail: str = ""  # 简短的原因说明（不包含任何 Cookie 值）
+
+    VALID: ClassVar[str] = "valid"
+    NO_VIP: ClassVar[str] = "no_vip"
+    INVALID: ClassVar[str] = "invalid"
+    ERROR: ClassVar[str] = "error"
+    DISABLED: ClassVar[str] = "disabled"
 
 
 @dataclass
@@ -326,12 +352,84 @@ class NetEaseMemberAuth:
             cache_expiry = self.config.get_netease_member_cache_expiry_time()
             if not self._member_info.is_expired(cache_expiry):
                 return self._member_info
-        
+
+        _status, member_info, _detail, reached_failure_branch = await self._query_member_status()
+        if member_info is not None:
+            return member_info
+
+        # 检查失败时的处理（Cookie 缺失、加密失败、响应缺少 profile/account 时直接返回 None，不走此分支）
+        if reached_failure_branch and self.config.should_netease_member_auto_disable_on_invalid():
+            self._member_info = None
+            self.logger.warning("会员认证失效，已自动禁用会员功能")
+
+        return None
+
+    async def probe_status(self) -> MemberProbe:
+        """
+        探测会员 Cookie 的当前状态（供运维监控使用）
+
+        总是绕过缓存直接请求网易云接口；成功时与 check_member_status 一样更新 self._member_info。
+        与 check_member_status 不同，结果会区分"Cookie 无效"和"网络/接口错误"。
+        不会触发 auto_disable_on_invalid 分支，也不会抛出异常。
+
+        Returns:
+            探测结果，detail 中不包含任何 Cookie 值
+        """
+        try:
+            if not self.config.is_netease_member_enabled():
+                return MemberProbe(MemberProbe.DISABLED, detail="会员功能未启用")
+
+            if not self.config.get_netease_member_music_u():
+                self._member_info = None
+                return MemberProbe(MemberProbe.INVALID, detail="已启用会员功能但未配置 MUSIC_U Cookie")
+
+            status, member_info, detail, _ = await self._query_member_status()
+            if status == MemberProbe.INVALID:
+                # 探测是强制刷新的权威结果：Cookie 已失效时丢弃缓存的会员信息，
+                # 否则在缓存过期前播放链路仍会把账号当作有效会员
+                self._member_info = None
+            return MemberProbe(status, member_info, detail)
+        except Exception as e:
+            self.logger.error(f"探测会员状态时出错: {type(e).__name__}")
+            return MemberProbe(MemberProbe.ERROR, detail=f"探测出错（{type(e).__name__}）")
+
+    @staticmethod
+    def _scrub_cookie_values(text: str, cookies: Dict[str, str]) -> str:
+        """从文本中移除 Cookie 值（例如异常信息中携带的 csrf_token 请求参数）"""
+        for value in cookies.values():
+            if isinstance(value, str) and len(value) >= 6 and value in text:
+                text = text.replace(value, "***")
+        return text
+
+    def _describe_exception(self, error: BaseException, cookies: Dict[str, str]) -> str:
+        """生成不含 Cookie 值的简短异常描述"""
+        message = self._scrub_cookie_values(str(error), cookies).strip()
+        if not message:
+            return type(error).__name__
+        if len(message) > 150:
+            message = message[:150] + "…"
+        return f"{type(error).__name__}: {message}"
+
+    async def _query_member_status(self) -> Tuple[str, Optional[MemberInfo], str, bool]:
+        """
+        请求网易云登录状态接口并分类结果（check_member_status 与 probe_status 共用）
+
+        成功获取会员信息时更新 self._member_info。
+
+        Returns:
+            (status, member_info, detail, reached_failure_branch)
+            - status: "valid" / "no_vip" / "invalid" / "error"
+            - member_info: 成功时的会员信息，否则为 None
+            - detail: 简短原因说明（不含 Cookie 值）
+            - reached_failure_branch: 为 True 表示 check_member_status 历史上会执行
+              "检查失败时的处理"（auto_disable_on_invalid）分支
+        """
+        cookies: Dict[str, str] = {}
         try:
             cookies = self.get_secure_cookies()
             if not cookies:
                 self.logger.warning("无法获取有效的会员Cookie")
-                return None
+                return MemberProbe.INVALID, None, "未配置有效的 MUSIC_U Cookie（缺失或格式无效）", False
 
             headers = self.get_member_headers("weapi")
 
@@ -349,7 +447,7 @@ class NetEaseMemberAuth:
                 self.logger.debug("WEAPI加密成功")
             except Exception as e:
                 self.logger.error(f"WEAPI加密失败: {e}")
-                return None
+                return MemberProbe.ERROR, None, f"WEAPI 加密失败（{type(e).__name__}）", False
 
             async with aiohttp.ClientSession(
                 timeout=self.timeout,
@@ -371,8 +469,14 @@ class NetEaseMemberAuth:
                                 account = result.get("account")
 
                                 if not profile or not account:
+                                    # 已过期的 MUSIC_U 会得到 code 200 但没有 profile/account 的响应
                                     self.logger.warning("API响应缺少profile或account信息")
-                                    return None
+                                    return (
+                                        MemberProbe.INVALID,
+                                        None,
+                                        "接口返回成功但缺少 profile 或 account 信息（MUSIC_U 已失效，未登录）",
+                                        False,
+                                    )
 
                                 member_info = MemberInfo(
                                     user_id=account.get("id", 0),
@@ -387,15 +491,22 @@ class NetEaseMemberAuth:
                                 if self.config.should_log_netease_member_authentication():
                                     self.logger.info(f"会员状态检查成功: {member_info.nickname} (VIP: {member_info.is_vip()})")
 
-                                return member_info
+                                status, _, detail = self._classify_member(member_info)
+                                return status, member_info, detail, False
                             else:
                                 error_msg = result.get('message', '未知错误') if result else '响应为空'
                                 self.logger.warning(f"会员状态检查失败: {error_msg}")
+                                code = result.get("code") if result else None
+                                if code == 301:
+                                    return MemberProbe.INVALID, None, f"需要登录（code 301）: {error_msg}", True
+                                return MemberProbe.ERROR, None, f"接口返回 code {code}: {error_msg}", True
 
                         except json.JSONDecodeError as e:
                             self.logger.error(f"解析API响应JSON失败: {e}")
+                            return MemberProbe.ERROR, None, "响应 JSON 解析失败", True
                         except Exception as e:
-                            self.logger.error(f"处理API响应时出错: {e}")
+                            self.logger.error(f"处理API响应时出错: {self._scrub_cookie_values(str(e), cookies)}")
+                            return MemberProbe.ERROR, None, f"处理响应出错（{self._describe_exception(e, cookies)}）", True
                     else:
                         self.logger.warning(f"会员状态检查HTTP错误: {response.status}")
                         # 读取响应内容用于调试
@@ -404,17 +515,27 @@ class NetEaseMemberAuth:
                             self.logger.debug(f"HTTP错误响应内容: {response_text[:200]}...")
                         except Exception:
                             pass
-            
+                        return MemberProbe.ERROR, None, f"HTTP {response.status}", True
+
         except Exception as e:
-            self.logger.error(f"检查会员状态时出错: {e}")
-        
-        # 检查失败时的处理
-        if self.config.should_netease_member_auto_disable_on_invalid():
-            self._member_info = None
-            self.logger.warning("会员认证失效，已自动禁用会员功能")
-        
-        return None
-    
+            self.logger.error(f"检查会员状态时出错: {self._scrub_cookie_values(str(e), cookies)}")
+            return MemberProbe.ERROR, None, f"请求出错（{self._describe_exception(e, cookies)}）", True
+
+    @staticmethod
+    def _classify_member(member_info: MemberInfo) -> Tuple[str, MemberInfo, str]:
+        """根据 VIP 状态把成功的会员信息分类为 valid / no_vip"""
+        try:
+            is_vip = member_info.is_vip()
+        except Exception:
+            is_vip = False
+        if is_vip:
+            return MemberProbe.VALID, member_info, f"已登录账号 {member_info.nickname}（vipType={member_info.vip_type}）"
+        return (
+            MemberProbe.NO_VIP,
+            member_info,
+            f"已登录账号 {member_info.nickname}，但当前没有 VIP（vipType={member_info.vip_type}）",
+        )
+
     async def get_member_audio_url(self, song_id: str, quality_level: Optional[str] = None) -> Optional[str]:
         """
         获取会员音频下载URL

@@ -16,7 +16,13 @@ bot:
 
 # 下载配置
 download:
-  temp_dir: "./temp"  # 临时文件存储目录
+  temp_dir: "./temp"  # 临时文件存储目录（下载的音频即缓存，跨重启保留，重复点播直接命中）
+  cache:
+    max_size_gb: 10              # 缓存容量上限（GB），超过后按“最久未播放”淘汰
+    low_watermark_ratio: 0.8     # 淘汰到上限的多少比例为止（回差，避免每首歌都触发删除）
+    protect_recent_minutes: 30   # 最近多少分钟内用过的文件不淘汰（正在播放/队列中的歌曲也不淘汰）
+    partial_max_age_minutes: 60  # 未完成的下载分片超过多少分钟视为残留并清理
+    maintenance_interval_minutes: 60  # 缓存对账、磁盘检查的间隔（分钟）
 
 # 音乐播放配置
 music:
@@ -48,6 +54,14 @@ playback:
   notify_absent_users: true  # 是否向缺席用户发送"轮到你的歌了"提醒通知
                             # 设置为 false 可禁用对不在语音频道的用户的提前通知
                             # 默认: true（启用通知）
+  prefetch_next: true        # 当前歌曲开始播放后在后台下载下一首，减少切歌等待
+
+# 运维告警（私信 bot.owner_id；同一类告警 6 小时内只发一次，同时写入日志）
+# 告警内容：网易云会员 Cookie 失效/恢复/无 VIP、YouTube/B站连续解析失败（可能需升级 yt-dlp 或被风控）、
+#           磁盘空间不足、缓存清理后仍超上限
+alerts:
+  disk_min_free_gb: 5        # 临时目录所在磁盘可用空间低于该值（GB）时告警
+  disk_min_free_percent: 10  # 或可用空间低于总容量的该百分比时告警
 
 # yt-dlp 配置（YouTube / Bilibili 音频提取）
 ytdlp:
