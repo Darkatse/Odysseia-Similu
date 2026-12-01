@@ -452,9 +452,28 @@ async def search_and_get_lyrics(song_title: str, artist: str = "") -> Optional[D
         return None
 
 
+def canonical_song_url(song_id: str) -> str:
+    """
+    构建网易云歌曲的规范化URL
+
+    规范化URL只包含歌曲ID，可长期保存（队列、历史记录），
+    播放前再由 NetEaseProvider 实时解析为可播放直链。
+
+    Args:
+        song_id: 歌曲ID
+
+    Returns:
+        形如 https://music.163.com/song?id={song_id} 的URL
+    """
+    return f"https://music.163.com/song?id={song_id}"
+
+
 def get_playback_url(song_id: str, use_api: bool = True, config: Optional[ConfigManager] = None) -> str:
     """
     获取播放URL的便捷函数
+
+    注意：use_api=True 时返回的 paugram 地址是元数据接口（返回JSON），
+    不是音频直链；新代码请使用 canonical_song_url() 作为入队URL。
 
     Args:
         song_id: 歌曲ID
